@@ -1,5 +1,3 @@
-using System.DirectoryServices.ActiveDirectory;
-
 namespace Sharphound
 {
     public class EnumerationDomain
