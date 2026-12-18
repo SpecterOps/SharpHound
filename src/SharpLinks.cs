@@ -168,6 +168,11 @@ namespace Sharphound
                 context.Logger.LogInformation(
                     "[RecurseDomains] Cross-domain enumeration may result in reduced data quality");
                 context.Domains = await BuildRecursiveDomainList(context).ToArrayAsync();
+                if (context.Domains.Length == 0) {
+                    context.Logger.LogError("Unable to build a domain list for RecurseDomains");
+                    context.Flags.IsFaulted = true;
+                }
+
                 return context;
             }
 
@@ -256,6 +261,7 @@ namespace Sharphound
             var utils = context.LDAPUtils;
             var log = context.Logger;
             if (!utils.GetDomain(out var domain)) {
+                log.LogError("Unable to resolve the current domain, cannot recurse domain trusts");
                 yield break;
             }
 
