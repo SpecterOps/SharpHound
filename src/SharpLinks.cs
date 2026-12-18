@@ -16,7 +16,6 @@
 
 using System;
 using System.Collections.Generic;
-using System.DirectoryServices.Protocols;
 using System.IO;
 using System.Linq;
 using System.Security.Principal;
@@ -26,7 +25,6 @@ using Newtonsoft.Json;
 using Sharphound.Client;
 using Sharphound.Runtime;
 using SharpHoundCommonLib;
-using SharpHoundCommonLib.Enums;
 using SharpHoundCommonLib.Models;
 using SharpHoundCommonLib.Processors;
 using Timer = System.Timers.Timer;
@@ -184,17 +182,7 @@ namespace Sharphound
 
                 var temp = new List<EnumerationDomain>();
                 var forestQueryFailed = false;
-                // Enumerate the forest's domains from the crossRef objects in the configuration
-                // naming context. The configuration NC is replicated forest-wide, so any domain in
-                // the forest can answer this, and the query respects the configured LDAP settings.
-                await foreach (var result in context.LDAPUtils.PagedQuery(new LdapQueryParameters {
-                                   DomainName = dObj.Name,
-                                   NamingContext = NamingContext.Configuration,
-                                   RelativeSearchBase = "CN=Partitions",
-                                   SearchScope = SearchScope.OneLevel,
-                                   LDAPFilter = "(&(objectClass=crossRef)(systemFlags:1.2.840.113556.1.4.803:=2))",
-                                   Attributes = new[] { "dnsRoot", "nCName" }
-                               })) {
+                await foreach (var result in context.LDAPUtils.GetForestDomains(dObj.Name)) {
                     if (!result.IsSuccess) {
                         context.Logger.LogError("Unable to enumerate forest domains for SearchForest: {Message}",
                             result.Error);
@@ -202,11 +190,7 @@ namespace Sharphound
                         break;
                     }
 
-                    if (!result.Value.TryGetProperty("dnsRoot", out var forestDomainName) ||
-                        string.IsNullOrWhiteSpace(forestDomainName)) {
-                        continue;
-                    }
-
+                    var forestDomainName = result.Value;
                     if (await context.LDAPUtils.GetDomainSidFromDomainName(forestDomainName) is not
                         (true, var domainSid)) {
                         context.Logger.LogWarning("Unable to resolve domain SID for {Domain}, skipping",
