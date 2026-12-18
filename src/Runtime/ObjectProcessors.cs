@@ -43,12 +43,13 @@ namespace Sharphound.Runtime {
         private readonly SPNProcessors _spnProcessor;
         private readonly WebClientServiceProcessor _webClientProcessor;
         private readonly SmbProcessor _smbProcessor;
+        private readonly SiteProcessor _siteProcessor;
         private readonly ConcurrentDictionary<string, Lazy<RegistryProcessor>> _registryProcessorMap = new();
         private readonly Channel<CSVComputerStatus> _compStatusChannel;
         
         public ObjectProcessors(IContext context, ILogger log, Channel<CSVComputerStatus> compStatusChannel) {
             _context = context;
-            _aclProcessor = new ACLProcessor(context.LDAPUtils);
+            _aclProcessor = context.ACLProcessorContext.CreateACLProcessor(context.LDAPUtils);
             _spnProcessor = new SPNProcessors(context.LDAPUtils);
             _ldapPropertyProcessor = new LdapPropertyProcessor(context.LDAPUtils);
             _domainTrustProcessor = new DomainTrustProcessor(context.LDAPUtils);
@@ -66,6 +67,7 @@ namespace Sharphound.Runtime {
             _localGroupProcessor = new LocalGroupProcessor(context.LDAPUtils);
             _webClientProcessor = new WebClientServiceProcessor(log);
             _smbProcessor = new SmbProcessor(context.PortScanTimeout);
+            _siteProcessor = new SiteProcessor(context.LDAPUtils);
             _methods = context.ResolvedCollectionMethods;
             _cancellationToken = context.CancellationTokenSource.Token;
             _log = log;
@@ -131,6 +133,12 @@ namespace Sharphound.Runtime {
                     return await ProcessCertTemplate(entry, resolvedSearchResult);
                 case Label.IssuancePolicy:
                     return await ProcessIssuancePolicy(entry, resolvedSearchResult);
+                case Label.Site:
+                    return await ProcessSiteObject(entry, resolvedSearchResult);
+                case Label.SiteServer:
+                    return await ProcessSiteServerObject(entry, resolvedSearchResult);
+                case Label.SiteSubnet:
+                    return await ProcessSiteSubnetObject(entry, resolvedSearchResult);
                 case Label.Base:
                     return null;
                 default:
@@ -399,14 +407,20 @@ namespace Sharphound.Runtime {
 
             if (_methods.HasFlag(CollectionMethod.NTLMRegistry)) {
                 await _context.DoDelay();
-                var processor = _registryProcessorMap.GetOrAdd(
-                    resolvedSearchResult.DomainSid,
-                    _ => new Lazy<RegistryProcessor>(() => {
-                        var newProcessor = new RegistryProcessor(null, new StrategyExecutor(), resolvedSearchResult.Domain);
-                        newProcessor.ComputerStatusEvent += HandleCompStatusEvent;
-                        return newProcessor;
-                    })).Value;
+                var processor = GetRegistryProcessor(resolvedSearchResult);
                 ret.NTLMRegistryData = await processor.ReadRegistrySettings(resolvedSearchResult.DisplayName);
+            }
+
+            if (_methods.HasFlag(CollectionMethod.AzureRegistry)) {
+                await _context.DoDelay();
+                var processor = GetRegistryProcessor(resolvedSearchResult);
+                
+                // Currently these values are added as properties. Future work is needed to refine to a more dedicated
+                // portion of the return object, as more collected values fill this returned object.
+                var azureRegistryData = await processor.ReadAzureRegistryData(apiName);
+                if (azureRegistryData.Collected) {
+                    ret.Properties["azvmid"] = azureRegistryData.Result.VmId;
+                }
             }
 
             if (_methods.HasFlag(CollectionMethod.WebClientService)) {
@@ -449,6 +463,16 @@ namespace Sharphound.Runtime {
             ret.LocalGroups = await localGroups.ToArrayAsync();
 
             return ret;
+        }
+
+        private RegistryProcessor GetRegistryProcessor(ResolvedSearchResult resolvedSearchResult) {
+            return _registryProcessorMap.GetOrAdd(
+                resolvedSearchResult.DomainSid,
+                _ => new Lazy<RegistryProcessor>(() => {
+                    var processor = new RegistryProcessor(null, new StrategyExecutor(), resolvedSearchResult.Domain);
+                    processor.ComputerStatusEvent += HandleCompStatusEvent;
+                    return processor;
+                })).Value;
         }
 
         private async void ProcessDomainController(ResolvedSearchResult resolvedSearchResult, Computer ret,
@@ -818,6 +842,8 @@ namespace Sharphound.Runtime {
                 var enrollmentAgentRestrictionsCollected = false;
                 var isUserSpecifiesSanEnabledCollected = false;
                 var roleSeparationEnabledCollected = false;
+                var disabledExtensionsCollected = false;
+                var rPCEncryptionCollected = false;
                 var caName = entry.GetProperty(LDAPProperties.Name);
                 var dnsHostName = entry.GetProperty(LDAPProperties.DNSHostName);
                 if (caName != null && dnsHostName != null) {
@@ -840,6 +866,8 @@ namespace Sharphound.Runtime {
                         EnrollmentAgentRestrictions = await _certAbuseProcessor.ProcessEAPermissions(caName,
                             resolvedSearchResult.Domain, dnsHostName, ret.HostingComputer),
                         RoleSeparationEnabled = await _certAbuseProcessor.IsRoleSeparationEnabled(dnsHostName, caName, ret.HostingComputer),
+                        DisabledExtensions = await _certAbuseProcessor.DisabledExtensions(dnsHostName, caName, ret.HostingComputer),
+                        RPCEncryptionEnforced = await _certAbuseProcessor.IsRPCEncryptionEnforced(dnsHostName, caName, ret.HostingComputer),
 
                         // The CASecurity exist in the AD object DACL and in registry of the CA server. We prefer to use the values from registry as they are the ground truth.
                         // If changes are made on the CA server, registry and the AD object is updated. If changes are made directly on the AD object, the CA server registry is not updated.
@@ -851,6 +879,8 @@ namespace Sharphound.Runtime {
                     enrollmentAgentRestrictionsCollected = cARegistryData.EnrollmentAgentRestrictions.Collected;
                     isUserSpecifiesSanEnabledCollected = cARegistryData.IsUserSpecifiesSanEnabled.Collected;
                     roleSeparationEnabledCollected = cARegistryData.RoleSeparationEnabled.Collected;
+                    disabledExtensionsCollected = cARegistryData.DisabledExtensions.Collected;
+                    rPCEncryptionCollected = cARegistryData.RPCEncryptionEnforced.Collected;
                     ret.CARegistryData = cARegistryData;
                 } else {
                     _log.LogWarning("The CA name or dnsHostname properties are null.");
@@ -860,6 +890,8 @@ namespace Sharphound.Runtime {
                 ret.Properties.Add("enrollmentagentrestrictionscollected", enrollmentAgentRestrictionsCollected);
                 ret.Properties.Add("isuserspecifiessanenabledcollected", isUserSpecifiesSanEnabledCollected);
                 ret.Properties.Add("roleseparationenabledcollected", roleSeparationEnabledCollected);
+                ret.Properties.Add("disabledextensionscollected", disabledExtensionsCollected);
+                ret.Properties.Add("rpcencryptioncollected", rPCEncryptionCollected);
             }
 
             return ret;
@@ -960,6 +992,155 @@ namespace Sharphound.Runtime {
 
             if (_methods.HasFlag(CollectionMethod.Container) || _methods.HasFlag(CollectionMethod.CertServices)) {
                 if (await _containerProcessor.GetContainingObject(entry) is (true, var container)) {
+                    ret.ContainedBy = container;
+                }
+            }
+
+            return ret;
+        }
+
+        private async Task<Site> ProcessSiteObject(IDirectoryObject entry,
+            ResolvedSearchResult resolvedSearchResult)
+        {
+            var ret = new Site
+            {
+                ObjectIdentifier = resolvedSearchResult.ObjectId
+            };
+
+            ret.Properties = new Dictionary<string, object>(GetCommonProperties(entry, resolvedSearchResult));
+
+            if (_methods.HasFlag(CollectionMethod.ACL) || _methods.HasFlag(CollectionMethod.Site))
+            {
+                var aces = await _aclProcessor.ProcessACL(resolvedSearchResult, entry, true)
+                    .ToArrayAsync(cancellationToken: _cancellationToken);
+                ret.Properties.Add("doesanyacegrantownerrights", aces.Any(ace => ace.IsPermissionForOwnerRightsSid));
+                ret.Properties.Add("doesanyinheritedacegrantownerrights", aces.Any(ace => ace.IsInheritedPermissionForOwnerRightsSid));
+                ret.Aces = aces;
+                ret.IsACLProtected = _aclProcessor.IsACLProtected(entry);
+                ret.Properties.Add("isaclprotected", ret.IsACLProtected);
+                ret.InheritanceHashes = _aclProcessor.GetInheritedAceHashes(entry, resolvedSearchResult).ToArray();
+            }
+
+            if (_methods.HasFlag(CollectionMethod.ObjectProps) || _methods.HasFlag(CollectionMethod.Site))
+            {
+                ret.Properties =
+                    ContextUtils.Merge(LdapPropertyProcessor.ReadSiteProperties(entry), ret.Properties);
+                if (_context.Flags.CollectAllProperties)
+                {
+                    ret.Properties = ContextUtils.Merge(_ldapPropertyProcessor.ParseAllProperties(entry),
+                        ret.Properties);
+                }
+            }
+
+            if (_methods.HasFlag(CollectionMethod.Container) || _methods.HasFlag(CollectionMethod.Site)) {
+                if (await _containerProcessor.GetContainingObject(entry) is (true, var container)) {
+                    ret.ContainedBy = container;
+                }
+            }
+
+            if (_methods.HasFlag(CollectionMethod.Site))
+            {
+                ret.Links = await _siteProcessor.ReadSiteGPLinks(resolvedSearchResult, entry).ToArrayAsync();            
+            }
+
+            return ret;
+        }
+
+        private async Task<SiteServer> ProcessSiteServerObject(IDirectoryObject entry,
+            ResolvedSearchResult resolvedSearchResult)
+        {
+            var ret = new SiteServer
+            {
+                ObjectIdentifier = resolvedSearchResult.ObjectId
+            };
+
+            ret.Properties = new Dictionary<string, object>(GetCommonProperties(entry, resolvedSearchResult));
+            
+            if (_methods.HasFlag(CollectionMethod.ACL) || _methods.HasFlag(CollectionMethod.Site))
+            {
+                var aces = await _aclProcessor.ProcessACL(resolvedSearchResult, entry, true)
+                    .ToArrayAsync(cancellationToken: _cancellationToken);
+                ret.Properties.Add("doesanyacegrantownerrights", aces.Any(ace => ace.IsPermissionForOwnerRightsSid));
+                ret.Properties.Add("doesanyinheritedacegrantownerrights", aces.Any(ace => ace.IsInheritedPermissionForOwnerRightsSid));
+                ret.Aces = aces;
+                ret.IsACLProtected = _aclProcessor.IsACLProtected(entry);
+                ret.Properties.Add("isaclprotected", ret.IsACLProtected);
+            }
+
+            if (_methods.HasFlag(CollectionMethod.ObjectProps) || _methods.HasFlag(CollectionMethod.Site))
+            {
+                ret.Properties =
+                    ContextUtils.Merge(LdapPropertyProcessor.ReadSiteServerProperties(entry), ret.Properties);
+                if (_context.Flags.CollectAllProperties)
+                {
+                    ret.Properties = ContextUtils.Merge(_ldapPropertyProcessor.ParseAllProperties(entry),
+                        ret.Properties);
+                }
+            }
+
+            if (_methods.HasFlag(CollectionMethod.Container) || _methods.HasFlag(CollectionMethod.Site)) {
+                if (await _siteProcessor.GetContainingSiteForServer(entry) is (true, var container))
+                {
+                    ret.ContainedBy = container;
+                }
+            }
+
+            if (_methods.HasFlag(CollectionMethod.Site)) {
+                if (await _siteProcessor.GetReferencedComputerForServer(entry) is (true, var server))
+                {
+                    ret.ServerIs = server;
+                }
+            }
+
+            return ret;
+        }
+
+        private async Task<SiteSubnet> ProcessSiteSubnetObject(IDirectoryObject entry,
+            ResolvedSearchResult resolvedSearchResult)
+        {
+            var ret = new SiteSubnet
+            {
+                ObjectIdentifier = resolvedSearchResult.ObjectId
+            };
+
+            ret.Properties = new Dictionary<string, object>(GetCommonProperties(entry, resolvedSearchResult));
+
+            if (_methods.HasFlag(CollectionMethod.ACL) || _methods.HasFlag(CollectionMethod.Site))
+            {
+                var aces = await _aclProcessor.ProcessACL(resolvedSearchResult, entry, true)
+                    .ToArrayAsync(cancellationToken: _cancellationToken);
+                ret.Properties.Add("doesanyacegrantownerrights", aces.Any(ace => ace.IsPermissionForOwnerRightsSid));
+                ret.Properties.Add("doesanyinheritedacegrantownerrights", aces.Any(ace => ace.IsInheritedPermissionForOwnerRightsSid));
+                ret.Aces = aces;
+                ret.IsACLProtected = _aclProcessor.IsACLProtected(entry);
+                ret.Properties.Add("isaclprotected", ret.IsACLProtected);
+            }
+            
+            var collectSiteProperties = _methods.HasFlag(CollectionMethod.ObjectProps) ||
+                                        _methods.HasFlag(CollectionMethod.Site);
+            var collectSiteContainment = _methods.HasFlag(CollectionMethod.Container) ||
+                                         _methods.HasFlag(CollectionMethod.Site);
+            Dictionary<string, object> siteProperties = null;
+
+            if (collectSiteProperties || collectSiteContainment)
+            {
+                siteProperties = LdapPropertyProcessor.ReadSiteSubnetProperties(entry);
+            }
+
+            if (collectSiteProperties)
+            {
+                ret.Properties = ContextUtils.Merge(siteProperties, ret.Properties);
+                if (_context.Flags.CollectAllProperties)
+                {
+                    ret.Properties = ContextUtils.Merge(_ldapPropertyProcessor.ParseAllProperties(entry),
+                        ret.Properties);
+                }
+            }
+
+            if (collectSiteContainment)
+            {
+                if (await _siteProcessor.GetContainingSiteForSubnet(siteProperties) is (true, var container))
+                {
                     ret.ContainedBy = container;
                 }
             }

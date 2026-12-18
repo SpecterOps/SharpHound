@@ -94,7 +94,7 @@ namespace Sharphound.Producers
                                 //Context.Logger.LogDebug("{Domain} AdminSDHolder SD Bytes: {Bytes}", domain.Name, B64);
 
                                 // Create an instance of ACLProcessor - _aclProcessor from ObjectProcessors isn't in this context
-                                 var aclProcessor = new ACLProcessor(Context.LDAPUtils);
+                                var aclProcessor = Context.ACLProcessorContext.CreateACLProcessor(Context.LDAPUtils);
 
                                 // Calculate the authoritative SD based on a hash of the implicit ACLs & AclProtected
                                 var authoritativeSd = aclProcessor.CalculateImplicitACLHash(sd);
@@ -181,6 +181,9 @@ namespace Sharphound.Producers
         {
             var cancellationToken = Context.CancellationTokenSource.Token;
             var configNcData = CreateConfigNCData();
+            var includeSecurityDescriptor = Array.Exists(configNcData.Attributes,
+                attribute => string.Equals(attribute, LDAPProperties.SecurityDescriptor,
+                    StringComparison.OrdinalIgnoreCase));
             var configurationNCsCollected = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
             if (string.IsNullOrEmpty(configNcData.Filter.GetFilter()))
@@ -201,7 +204,7 @@ namespace Sharphound.Producers
                                            Attributes = configNcData.Attributes,
                                            DomainName = domain.Name,
                                            SearchBase = path,
-                                           IncludeSecurityDescriptor = Context.ResolvedCollectionMethods.HasFlag(CollectionMethod.ACL)
+                                           IncludeSecurityDescriptor = includeSecurityDescriptor
                                        }, cancellationToken)){
                             if (!result.IsSuccess) {
                                 Context.Logger.LogError("Error during main ldap query:{Message} ({Code})", result.Error, result.ErrorCode);
@@ -222,7 +225,7 @@ namespace Sharphound.Producers
                                            LDAPFilter = filter,
                                            Attributes = configNcData.Attributes,
                                            DomainName = domain.Name,
-                                           IncludeSecurityDescriptor = Context.ResolvedCollectionMethods.HasFlag(CollectionMethod.ACL),
+                                           IncludeSecurityDescriptor = includeSecurityDescriptor,
                                            NamingContext = NamingContext.Configuration
                                        }, cancellationToken)){
                             if (!result.IsSuccess) {
