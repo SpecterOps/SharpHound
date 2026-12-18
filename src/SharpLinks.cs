@@ -16,7 +16,6 @@
 
 using System;
 using System.Collections.Generic;
-using System.DirectoryServices.ActiveDirectory;
 using System.IO;
 using System.Linq;
 using System.Security.Principal;
@@ -26,6 +25,7 @@ using Newtonsoft.Json;
 using Sharphound.Client;
 using Sharphound.Runtime;
 using SharpHoundCommonLib;
+using SharpHoundCommonLib.Models;
 using SharpHoundCommonLib.Processors;
 using Timer = System.Timers.Timer;
 
@@ -56,6 +56,11 @@ namespace Sharphound
                 context.Logger.LogTrace("You must specify both LdapUsername and LdapPassword if using these options!");
                 context.Flags.IsFaulted = true;
                 return context;
+            }
+
+            var configWarnings = options.GetConfigWarnings();
+            if (!string.IsNullOrEmpty(configWarnings)) {
+                context.Logger.LogWarning("{Warnings}", configWarnings);
             }
 
             if (string.IsNullOrWhiteSpace(context.DomainName)) {
@@ -163,6 +168,11 @@ namespace Sharphound
                 context.Logger.LogInformation(
                     "[RecurseDomains] Cross-domain enumeration may result in reduced data quality");
                 context.Domains = await BuildRecursiveDomainList(context).ToArrayAsync();
+                if (context.Domains.Length == 0) {
+                    context.Logger.LogError("Unable to build a domain list for RecurseDomains");
+                    context.Flags.IsFaulted = true;
+                }
+
                 return context;
             }
 
@@ -175,26 +185,34 @@ namespace Sharphound
                     return context;
                 }
 
-                Forest forest;
-                try {
-                    forest = dObj.Forest;
-                } catch (Exception e) {
-                    context.Logger.LogError("Unable to get forest object for SearchForest: {Message}", e.Message);
-                    context.Flags.IsFaulted = true;
-                    return context;
-                }
-
                 var temp = new List<EnumerationDomain>();
-                foreach (Domain d in forest.Domains) {
-                    var entry = d.GetDirectoryEntry().ToDirectoryObject();
-                    if (!entry.TryGetSecurityIdentifier(out var domainSid)) {
+                var forestQueryFailed = false;
+                await foreach (var result in context.LDAPUtils.GetForestDomains(dObj.Name)) {
+                    if (!result.IsSuccess) {
+                        context.Logger.LogError("Unable to enumerate forest domains for SearchForest: {Message}",
+                            result.Error);
+                        forestQueryFailed = true;
+                        break;
+                    }
+
+                    var forestDomainName = result.Value;
+                    if (await context.LDAPUtils.GetDomainSidFromDomainName(forestDomainName) is not
+                        (true, var domainSid)) {
+                        context.Logger.LogWarning("Unable to resolve domain SID for {Domain}, skipping",
+                            forestDomainName);
                         continue;
                     }
 
                     temp.Add(new EnumerationDomain() {
-                        Name = d.Name,
+                        Name = forestDomainName,
                         DomainSid = domainSid
                     });
+                }
+
+                if (forestQueryFailed || temp.Count == 0) {
+                    context.Logger.LogError("Unable to get forest domains for SearchForest");
+                    context.Flags.IsFaulted = true;
+                    return context;
                 }
 
                 context.Domains = temp.ToArray();
@@ -216,8 +234,7 @@ namespace Sharphound
                 return context;
             }
 
-            if (domainObject != null && domainObject.GetDirectoryEntry().ToDirectoryObject()
-                    .TryGetSecurityIdentifier(out var sid)) {
+            if (domainObject != null && await GetDomainSid(context, domainObject) is { } sid) {
                 context.Domains = new[] {
                     new EnumerationDomain {
                         Name = domain,
@@ -244,11 +261,16 @@ namespace Sharphound
             var utils = context.LDAPUtils;
             var log = context.Logger;
             if (!utils.GetDomain(out var domain)) {
+                log.LogError("Unable to resolve the current domain, cannot recurse domain trusts");
                 yield break;
             }
 
             var trustHelper = new DomainTrustProcessor(utils);
-            var dSidSuccess = domain.GetDirectoryEntry().ToDirectoryObject().TryGetSecurityIdentifier(out var dSid);
+            var dSid = await GetDomainSid(context, domain);
+            if (dSid == null) {
+                log.LogError("Unable to resolve domain SID for {Domain}, cannot recurse domain trusts", domain.Name);
+                yield break;
+            }
 
             var dName = domain.Name;
             enumerationQueue.Enqueue((dSid, dName));
@@ -276,6 +298,16 @@ namespace Sharphound
 
             foreach (var domainResult in domainResults.GroupBy(x => x.DomainSid).Select(x => x.First()))
                 yield return domainResult;
+        }
+
+        /// <summary>
+        ///     Returns the domain SID from resolved domain metadata, falling back to a SID lookup
+        ///     when the metadata read did not provide one. Returns null if neither succeeds.
+        /// </summary>
+        private static async Task<string> GetDomainSid(IContext context, LdapDomainInfo domain) {
+            if (!string.IsNullOrWhiteSpace(domain.DomainSid)) return domain.DomainSid;
+            if (await context.LDAPUtils.GetDomainSidFromDomainName(domain.Name) is (true, var sid)) return sid;
+            return null;
         }
 
         public IContext StartBaseCollectionTask(IContext context) {

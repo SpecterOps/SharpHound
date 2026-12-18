@@ -105,6 +105,9 @@ namespace Sharphound
         [Option(HelpText = "Disables Kerberos Signing/Sealing", Default = false)]
         public bool DisableSigning { get; set; }
 
+        [Option(HelpText = "Allow falling back to legacy domain resolution if LDAP domain resolution fails. The fallback may ignore configured LDAP settings", Default = false)]
+        public bool AllowUncontrolledDomainFallback { get; set; }
+
         //Options that affect how enumeration is performed
         [Option(HelpText = "Skip checking if 445 is open", Default = false)]
         public bool SkipPortCheck { get; set; }

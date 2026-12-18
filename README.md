@@ -103,6 +103,8 @@ The listing below details the CLI arguments SharpHound supports. Additional deta
 
   --disablesigning           (Default: false) Disables Kerberos Signing/Sealing
 
+  --allowuncontrolleddomainfallback  (Default: false) Allow falling back to legacy domain resolution if LDAP domain resolution fails. The fallback may ignore configured LDAP settings
+
   --skipportcheck            (Default: false) Skip checking if 445 is open
 
   --portchecktimeout         (Default: 500) Timeout for port checks in milliseconds
